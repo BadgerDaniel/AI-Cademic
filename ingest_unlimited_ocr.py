@@ -80,8 +80,8 @@ def list_pdfs(pdf_dir: Path, only: list[str] | None, skip: set[str]) -> list[Pat
     return pdfs
 
 
-def render_pages(pdf_path: Path, img_dir: Path, dpi: int) -> list[Path]:
-    """Render each page to PNG (cached). Mirrors the model card's pdf_to_images."""
+def render_pages(pdf_path: Path, img_dir: Path, dpi: int, force: bool = False) -> list[Path]:
+    """Render each page to PNG (cached unless force). Mirrors the model card's pdf_to_images."""
     import fitz  # PyMuPDF
 
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +90,7 @@ def render_pages(pdf_path: Path, img_dir: Path, dpi: int) -> list[Path]:
         mat = fitz.Matrix(dpi / 72, dpi / 72)
         for i, page in enumerate(doc):
             p = img_dir / f"page_{i + 1:04d}.png"
-            if not p.exists():
+            if force or not p.exists():
                 page.get_pixmap(matrix=mat).save(str(p))
             paths.append(p)
     return paths
@@ -103,8 +103,12 @@ def split_pages(text: str, expected: int) -> list[str]:
     whole batch on its first page and warn rather than misattribute pages.
     """
     parts = text.split(PAGE_MARKER)
+    # Markers may come before each page ("<PAGE>a<PAGE>b", per the model card) or after
+    # it ("a<PAGE>b<PAGE>"), which leaves an empty piece at the start or the end.
     if parts and not parts[0].strip():
         parts = parts[1:]
+    elif len(parts) == expected + 1 and not parts[-1].strip():
+        parts = parts[:-1]
     if len(parts) == expected:
         return [p.strip() for p in parts]
     log(f"    ! expected {expected} pages, found {len(parts)} <PAGE> segments; "
@@ -258,10 +262,21 @@ def stage_ocr(args) -> None:
     for pdf in pdfs:
         doc_dir = out_dir / slugify(pdf.stem)
         pages_file = doc_dir / "pages.json"
+        settings_file = doc_dir / "settings.json"
+
+        # Cached images and batch output are only valid for the settings that made
+        # them. Refuse to mix results from a different backend or DPI.
+        settings = {"backend": args.backend, "dpi": args.dpi}
+        if settings_file.exists() and not args.force:
+            old = json.loads(settings_file.read_text(encoding="utf-8"))
+            if old != settings:
+                sys.exit(f"{doc_dir} holds output made with {old}, but this run uses {settings}. "
+                         f"Use a different --out, or --force to redo it.")
         if pages_file.exists() and not args.force:
             log(f"- {pdf.name}: already done, skipping (use --force to redo)")
             continue
         doc_dir.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(json.dumps(settings), encoding="utf-8")
 
         if args.backend == "pdftext":
             import fitz
@@ -270,12 +285,13 @@ def stage_ocr(args) -> None:
             images = None
             text_backend = PdfTextBackend(pdf)
         else:
-            images = render_pages(pdf, doc_dir / "images", args.dpi)
+            images = render_pages(pdf, doc_dir / "images", args.dpi, args.force)
             n_pages = len(images)
         log(f"- {pdf.name}: {n_pages} pages")
 
         # Per-batch results are cached so an interrupted run (e.g. CUDA OOM) resumes.
         pages: list[dict] = []
+        incomplete = False
         bs = max(1, args.pages_per_batch)
         for start in range(0, n_pages, bs):
             nums = list(range(start + 1, min(start + bs, n_pages) + 1))
@@ -289,11 +305,24 @@ def stage_ocr(args) -> None:
                 else:
                     raw = backend.run([images[n - 1] for n in nums],
                                       doc_dir / "model_output" / raw_file.stem)
-                raw_file.write_text(raw, encoding="utf-8")
                 log(f"    pages {nums[0]}-{nums[-1]} in {time.time() - t0:.1f}s")
+                # Don't cache an empty result: a cached batch is skipped on later runs,
+                # so a failed batch would never be retried. (Blank pages in the
+                # pdftext baseline are genuinely empty and are fine to cache.)
+                if raw.replace(PAGE_MARKER, "").strip() or args.backend == "pdftext":
+                    raw_file.write_text(raw, encoding="utf-8")
+                else:
+                    incomplete = True
+                    log(f"    ! empty output for pages {nums[0]}-{nums[-1]}; not cached, "
+                        f"will retry next run. Check {doc_dir / 'model_output' / raw_file.stem}")
             for n, page_text in zip(nums, split_pages(raw, len(nums))):
                 pages.append({"page": n, "text": page_text})
 
+        if incomplete:
+            # Without pages.json the next run doesn't treat this paper as done, so it
+            # retries the empty batches (and reuses the cached good ones).
+            log(f"  ! {pdf.name}: some batches came back empty; pages.json not written")
+            continue
         pages_file.write_text(json.dumps({
             "source": pdf.name,
             "backend": args.backend,
@@ -418,6 +447,13 @@ def stage_embed(args) -> None:
             log("-" * 60 + "\n" + context_string(r)[:400])
         return
 
+    is_default_ns = args.namespace in ("", "__default__")
+    if is_default_ns and not args.allow_default_namespace:
+        sys.exit("Refusing to write to the default namespace the live app uses. "
+                 "Pass --allow-default-namespace if you really mean it.")
+    if is_default_ns and args.replace:
+        sys.exit("--replace would wipe the live app's default namespace. Not allowed.")
+
     from openai import OpenAI
     from pinecone import Pinecone
 
@@ -428,15 +464,32 @@ def stage_embed(args) -> None:
     client = OpenAI(api_key=openai_key)
     index = Pinecone(api_key=pinecone_key).Index(INDEX_NAME)
 
-    if args.namespace in ("", "__default__") and not args.allow_default_namespace:
-        sys.exit("Refusing to write to the default namespace the live app uses. "
-                 "Pass --allow-default-namespace if you really mean it.")
+    # Upsert never removes vectors. If a re-run produces fewer chunks, the leftover IDs
+    # would stay in Pinecone but vanish from the dict, and the app's dic_embed[id]
+    # lookup would raise KeyError. So a namespace that already has vectors must be
+    # cleared first (--replace), never topped up.
+    stats = index.describe_index_stats()
+    namespaces = stats.get("namespaces", {}) if isinstance(stats, dict) else (stats.namespaces or {})
+    ns_info = namespaces.get(args.namespace)
+    existing = (ns_info.get("vector_count", 0) if isinstance(ns_info, dict)
+                else getattr(ns_info, "vector_count", 0)) if ns_info else 0
+    if existing:
+        if not args.replace:
+            sys.exit(f"Namespace '{args.namespace}' already has {existing} vectors. Re-run with "
+                     f"--replace to clear it first, or use a different --namespace.")
+        log(f"Clearing {existing} vectors from namespace '{args.namespace}' ...")
+        index.delete(delete_all=True, namespace=args.namespace)
 
-    dic = {}
+    # Write the dict before uploading: its contents are known now, and if the upload
+    # fails partway, every vector that did land still has its text in the dict.
+    dic = {r["id"]: context_string(r) for r in records}
+    args.dict_path.write_text(json.dumps(dic, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"Wrote {len(dic)} entries -> {args.dict_path}")
+
     bs = args.batch_size
     for i in range(0, len(records), bs):
         batch = records[i:i + bs]
-        texts = [context_string(r) for r in batch]
+        texts = [dic[r["id"]] for r in batch]
         resp = client.embeddings.create(input=texts, model=EMBED_MODEL)
         vectors = []
         for r, text, d in zip(batch, texts, resp.data):
@@ -447,11 +500,9 @@ def stage_embed(args) -> None:
                 "metadata": {"source": r["source"], "page": r["page"],
                              "section": r["section"][:200], "text": text},
             })
-            dic[r["id"]] = text
         index.upsert(vectors=vectors, namespace=args.namespace)
         log(f"  upserted {i + len(batch)}/{len(records)}")
 
-    args.dict_path.write_text(json.dumps(dic, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"Done. {len(dic)} vectors in namespace '{args.namespace}'; dict -> {args.dict_path}")
 
 
@@ -486,6 +537,8 @@ def main() -> None:
     g = ap.add_argument_group("embed")
     g.add_argument("--namespace", default="uocr")
     g.add_argument("--allow-default-namespace", action="store_true")
+    g.add_argument("--replace", action="store_true",
+                   help="clear the namespace before uploading (needed if it already has vectors)")
     g.add_argument("--dict-path", type=Path, default=DEFAULT_DICT_PATH)
     g.add_argument("--batch-size", type=int, default=64)
     g.add_argument("--dry-run", action="store_true")
